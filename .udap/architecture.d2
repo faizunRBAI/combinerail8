@@ -1,0 +1,9 @@
+# udap:meta cloud=aws region=us-east-1 target=ec2
+
+vpc: Default VPC (us-east-1) {
+  ec2: Web Server (t2.micro) { shape: rectangle; udap-type: aws.ec2 }
+}
+user: User { shape: person; udap-type: generic.user }
+
+user -> vpc.ec2: HTTPS / HTTP (port 80)
+vpc.ec2 -> vpc.ec2: Nginx → Laravel (127.0.0.1:8000)

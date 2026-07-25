@@ -1,0 +1,207 @@
+---
+- name: Configure combinerail8 web server
+  hosts: web
+  become: true
+  gather_facts: true
+
+  vars:
+    app_dir: /var/www/combinerail8
+    php_version: "8.3"
+
+  tasks:
+    # ── System bootstrap ──────────────────────────────────────────────────
+    - name: Wait for SSH to be fully ready
+      ansible.builtin.wait_for_connection:
+        timeout: 120
+
+    - name: Wait for cloud-init to finish (avoids apt lock races)
+      ansible.builtin.command: cloud-init status --wait
+      changed_when: false
+
+    - name: Update apt cache
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Install base packages
+      ansible.builtin.apt:
+        name:
+          - software-properties-common
+          - curl
+          - unzip
+          - git
+          - nginx
+        state: present
+
+    # ── PHP 8.3 via ondrej/php PPA ────────────────────────────────────────
+    - name: Add ondrej/php PPA
+      ansible.builtin.apt_repository:
+        repo: ppa:ondrej/php
+        state: present
+        update_cache: true
+
+    - name: Install PHP 8.3 and extensions
+      ansible.builtin.apt:
+        name:
+          - php8.3-fpm
+          - php8.3-cli
+          - php8.3-mbstring
+          - php8.3-xml
+          - php8.3-curl
+          - php8.3-zip
+          - php8.3-bcmath
+          - php8.3-tokenizer
+        state: present
+
+    # ── Composer ──────────────────────────────────────────────────────────
+    - name: Download Composer installer
+      ansible.builtin.get_url:
+        url: https://getcomposer.org/installer
+        dest: /tmp/composer-setup.php
+        mode: "0644"
+
+    - name: Install Composer globally
+      ansible.builtin.command:
+        cmd: php /tmp/composer-setup.php --install-dir=/usr/local/bin --filename=composer
+        creates: /usr/local/bin/composer
+
+    # ── Application deployment ────────────────────────────────────────────
+    - name: Create app directory
+      ansible.builtin.file:
+        path: "{{ app_dir }}"
+        state: directory
+        owner: www-data
+        group: www-data
+        mode: "0755"
+
+    - name: Copy application files to server
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../"
+        dest: "{{ app_dir }}/"
+        owner: www-data
+        group: www-data
+        mode: "0644"
+        directory_mode: "0755"
+        rsync_opts: []
+      notify: Restart PHP-FPM
+
+    - name: Write .env file
+      ansible.builtin.template:
+        src: env.j2
+        dest: "{{ app_dir }}/.env"
+        owner: www-data
+        group: www-data
+        mode: "0640"
+      no_log: true
+      notify: Restart PHP-FPM
+
+    - name: Install Composer dependencies (production)
+      ansible.builtin.command:
+        cmd: composer install --no-interaction --prefer-dist --optimize-autoloader --no-dev
+        chdir: "{{ app_dir }}"
+      environment:
+        COMPOSER_ALLOW_SUPERUSER: "1"
+      changed_when: true
+
+    - name: Generate application key
+      ansible.builtin.command:
+        cmd: php artisan key:generate --force
+        chdir: "{{ app_dir }}"
+      changed_when: true
+
+    - name: Set storage and bootstrap/cache permissions
+      ansible.builtin.file:
+        path: "{{ app_dir }}/{{ item }}"
+        state: directory
+        owner: www-data
+        group: www-data
+        mode: "0775"
+        recurse: true
+      loop:
+        - storage
+        - bootstrap/cache
+
+    - name: Run Laravel optimize
+      ansible.builtin.command:
+        cmd: php artisan optimize
+        chdir: "{{ app_dir }}"
+      changed_when: true
+
+    # ── Nginx configuration ───────────────────────────────────────────────
+    - name: Remove default Nginx site
+      ansible.builtin.file:
+        path: /etc/nginx/sites-enabled/default
+        state: absent
+      notify: Reload Nginx
+
+    - name: Write Nginx vhost for Laravel
+      ansible.builtin.copy:
+        dest: /etc/nginx/sites-available/combinerail8
+        content: |
+          server {
+              listen 80;
+              server_name _;
+              root {{ app_dir }}/public;
+              index index.php;
+
+              client_max_body_size 20M;
+
+              location / {
+                  try_files $uri $uri/ /index.php?$query_string;
+              }
+
+              location ~ \.php$ {
+                  fastcgi_pass unix:/run/php/php{{ php_version }}-fpm.sock;
+                  fastcgi_index index.php;
+                  fastcgi_param SCRIPT_FILENAME $realpath_root$fastcgi_script_name;
+                  include fastcgi_params;
+              }
+
+              location ~ /\.ht {
+                  deny all;
+              }
+          }
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Reload Nginx
+
+    - name: Enable combinerail8 Nginx site
+      ansible.builtin.file:
+        src: /etc/nginx/sites-available/combinerail8
+        dest: /etc/nginx/sites-enabled/combinerail8
+        state: link
+      notify: Reload Nginx
+
+    # ── Services ──────────────────────────────────────────────────────────
+    - name: Ensure PHP-FPM is enabled and running
+      ansible.builtin.systemd:
+        name: "php{{ php_version }}-fpm"
+        enabled: true
+        state: started
+
+    - name: Flush handlers (apply config before health check)
+      ansible.builtin.meta: flush_handlers
+
+    - name: Ensure Nginx is enabled and running
+      ansible.builtin.systemd:
+        name: nginx
+        enabled: true
+        state: started
+
+    - name: Wait for app to be reachable on port 80
+      ansible.builtin.wait_for:
+        port: 80
+        host: "{{ inventory_hostname }}"
+        timeout: 60
+
+  handlers:
+    - name: Restart PHP-FPM
+      ansible.builtin.systemd:
+        name: "php{{ php_version }}-fpm"
+        state: restarted
+
+    - name: Reload Nginx
+      ansible.builtin.systemd:
+        name: nginx
+        state: reloaded
